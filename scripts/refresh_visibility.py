@@ -832,11 +832,76 @@ def _patch_exec_html(path, record_date, prev_date, pulls, score, prev_score,
             f'<div class="wow-r">{rows_html}</div>')
     new_src, n = pattern.subn(repl, src, count=1)
     if n == 0:
-        print(f"  [exec] {path.name}: WARNING — WoW pattern not matched")
+        # Legacy wow-band pattern not matched — try the v3 .movers layout
+        # that the Nov 9 batch rewrite introduced on 5 of 6 TELUS exec files.
+        src_v3 = _patch_v3_exec(src, path, score, prev_score, pulls,
+                                prev_date, record_date,
+                                matrix_curr, matrix_prev, audience_filter)
+        if src_v3 is not None:
+            path.write_text(src_v3)
+            return True
+        print(f"  [exec] {path.name}: WARNING — neither wow-band nor v3 pattern matched")
     else:
         src = new_src
     path.write_text(src)
     return n > 0
+
+
+def _patch_v3_exec(src, path, score, prev_score, pulls, prev_date, record_date,
+                   matrix_curr, matrix_prev, audience_filter):
+    """Patch v3-layout exec HTML (has class="movers" grid, no wow-band). Updates
+    hero-score, hero-delta, hero-label pulls count, and the 4 .mover cards.
+    Returns updated src, or None if the file isn't v3 (caller falls back)."""
+    if 'class="movers"' not in src:
+        return None
+    _, prev_short = _pretty_date(prev_date)
+
+    # Hero score.
+    src = re.sub(r'(<div class="hero-score">)\d+(<small>/100</small></div>)',
+                 rf'\g<1>{score}\g<2>', src)
+
+    # Hero delta — computed from score vs prev_score.
+    delta = score - prev_score
+    if delta > 0:
+        delta_html = f'▲ +{delta} vs {prev_short}'
+    elif delta < 0:
+        delta_html = f'▼ {delta} vs {prev_short}'
+    else:
+        delta_html = f'■ flat vs {prev_short}'
+    src = re.sub(r'(<div class="hero-delta">)[^<]+(</div>)',
+                 rf'\g<1>{delta_html}\g<2>', src)
+
+    # Pulls count — "N pulls on record" anywhere in hero-label.
+    src = re.sub(r'\b\d+ pulls on record', f'{pulls} pulls on record', src)
+
+    # .movers block — replace all 4 cards with fresh picks via balanced-div walk.
+    start = src.find('<div class="movers">')
+    if start >= 0:
+        depth, end = 0, start
+        for mm in re.finditer(r'<div\b|</div>', src[start:]):
+            depth += 1 if mm.group().startswith("<div") else -1
+            if depth == 0:
+                end = start + mm.end()
+                break
+        picks = _pick_movers(matrix_curr, matrix_prev, audience_filter, k=4)
+        if picks:
+            cards = []
+            for slug, prev, curr, d in picks:
+                direction = "up" if d > 0 else "down"
+                arrow = "▲" if d > 0 else "▼"
+                delta_s = f"{arrow} {'+' if d > 0 else ''}{d}"
+                label = _slug_to_label(slug)
+                score_s = f"{prev} → {curr} · major mover"
+                cards.append(
+                    f'<div class="mover {direction}">'
+                    f'<span class="delta">{delta_s}</span>'
+                    f'<span class="label">{label}</span>'
+                    f'<span class="score">{score_s}</span></div>'
+                )
+            new_block = '<div class="movers">\n  ' + '\n  '.join(cards) + '\n</div>'
+            src = src[:start] + new_block + src[end:]
+            print(f"  [exec] {path.name}: v3 .movers updated ({len(picks)} cards)")
+    return src
 
 
 def _render_exec_pdf(basename):
@@ -963,7 +1028,22 @@ def slug(text, limit=40):
 
 
 
-MODEL_ORDER = ["gpt-4o-mini", "gemini-2.5-flash", "sonar", "google-aio", "google-ai-mode"]
+# (model_id, column_label). Peekaboo returns a `model` field we key on + a
+# `label` for display. Adding Claude + Copilot slots ahead of data arriving;
+# until the brand has runs on them, those columns render as `·` per prompt.
+# If the IDs below don't match the API's eventual values the fallback is
+# still safe — columns just stay empty until MODEL_ORDER is corrected.
+MODEL_ORDER = [
+    ("gpt-4o-mini",      "ChatGPT"),
+    ("gemini-2.5-flash", "Gemini"),
+    ("sonar",            "Perplexity"),
+    ("google-aio",       "AIO"),
+    ("google-ai-mode",   "AI Mode"),
+    ("claude-sonnet",    "Claude"),
+    ("copilot",          "Copilot"),
+]
+MODEL_IDS    = [m for m, _ in MODEL_ORDER]
+MODEL_LABELS = [l for _, l in MODEL_ORDER]
 
 
 def pull_matrix(cfg, brand_id, ctx):
@@ -985,7 +1065,7 @@ def matrix_record(details):
         o = d["overall"]
         out[slug(d["text"])] = {"overall": o["score"] if o["totalRuns"] else None,
                                 "runs": o["totalRuns"],
-                                "models": {m: by.get(m) for m in MODEL_ORDER}}
+                                "models": {m: by.get(m) for m in MODEL_IDS}}
     return out
 
 
@@ -1003,15 +1083,21 @@ def matrix_rows_html(details):
         t = _h.escape(d["text"][:72] + ("…" if len(d["text"]) > 72 else ""))
         by = {m["model"]: (m["score"] if m["totalRuns"] else None) for m in d["models"]}
         o = d["overall"]
-        cells = "".join(_cell(by.get(m)) for m in MODEL_ORDER)
+        cells = "".join(_cell(by.get(m)) for m in MODEL_IDS)
         overall = _cell(o["score"] if o["totalRuns"] else None)
         rows.append('<tr style="border-top:1px solid rgba(0,0,0,.07)"><td style="padding:5px 8px;line-height:1.3;font-size:12.5px">' + t + '</td>' + cells + overall + '</tr>')
     return "".join(rows)
 
 
 def splice(path, start_marker, end_marker, content):
+    """No-op if either marker is missing. The rebuild_full_report() swap
+    produces a dashboard without BANDTITLE/MATRIX markers; the dashboard
+    renders its own stats natively, so the splice becomes redundant and
+    should silently skip rather than crash the Monday run."""
     p = pathlib.Path(path)
     src = p.read_text()
+    if start_marker not in src or end_marker not in src:
+        return
     a = src.index(start_marker) + len(start_marker)
     b = src.index(end_marker)
     p.write_text(src[:a] + content + src[b:])
@@ -1178,7 +1264,9 @@ def main():
     table = ('<div style="margin-top:14px;border-top:1px solid rgba(0,0,0,.08);padding-top:12px">'
              '<div class="cc-sub" style="margin-bottom:8px"><strong>Prompt &times; model matrix</strong> &middot; visibility score per surface, 7-day window ended ' + record["date"] + ' &middot; &ldquo;&middot;&rdquo; = no runs in window</div>'
              '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12px">'
-             '<thead><tr style="text-align:center"><th style="text-align:left;padding:5px 8px">Prompt</th><th>ChatGPT</th><th>Gemini</th><th>Perplexity</th><th>AIO</th><th>AI Mode</th><th>Overall</th></tr></thead>'
+             '<thead><tr style="text-align:center"><th style="text-align:left;padding:5px 8px">Prompt</th>'
+             + "".join(f"<th>{lbl}</th>" for lbl in MODEL_LABELS)
+             + '<th>Overall</th></tr></thead>'
              '<tbody>' + matrix_rows_html(details) + '</tbody></table></div></div>')
     splice(report, "<!-- MATRIX:START -->", "<!-- MATRIX:END -->", table)
     # rebuild the trajectory page from the (now updated) store
